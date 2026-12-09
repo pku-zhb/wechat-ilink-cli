@@ -1,0 +1,29 @@
+# wechat-ilink-cli configuration template
+# Run `wechat-ilink login` to populate bot_id, owner_id, and a 0600 token file automatically,
+# or copy this template to ~/.config/wechat-ilink/config.toml and fill in your values.
+
+base_url = "https://ilinkai.weixin.qq.com"
+bot_id = "REPLACE_WITH_BOT_ID@im.bot"
+owner_id = "REPLACE_WITH_OWNER_ID@im.wechat"
+state_dir = "~/.local/state/wechat-ilink"
+
+# Secret resolution order:
+#   1. $WECHAT_ILINK_TOKEN environment variable
+#   2. token_command (optional external secret manager command printing the token on stdout)
+#   3. token_file (default: <state_dir>/bot.token, mode 0600)
+# token_command = ["secret-tool", "lookup", "service", "wechat-ilink"]
+# token_file = "~/.local/state/wechat-ilink/bot.token"
+
+poll_seconds = 2
+max_file_bytes = 20971520 # 20 MiB
+hook_cooldown_seconds = 2
+
+# Optional shell hook executed whenever new unread messages arrive.
+# Receives WECHAT_UNREAD_COUNT, WECHAT_LATEST_ID, and WECHAT_CONFIG in its environment.
+# Examples:
+#   on_message = "/usr/local/bin/on-wechat-message.sh"
+#   on_message = "claude -p 'Check wechat-ilink read --unread and reply via wechat-ilink'"
+on_message = ""
+
+# Optional loopback HTTP health probe endpoint (`GET /health`).
+# health_listen = "127.0.0.1:18596"

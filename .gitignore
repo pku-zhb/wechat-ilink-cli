@@ -1,0 +1,8 @@
+/wechat-ilink
+/dist/
+config.toml
+*.token
+*.db
+*.db-shm
+*.db-wal
+*.lock
