@@ -275,7 +275,7 @@ func (c *Client) resolveCDNIPs(ctx context.Context) []string {
 		Timeout:   2500 * time.Millisecond,
 		Transport: &http.Transport{},
 	}
-	query := "?name=" + cdnPreferHost + "&type=A&edns_client_subnet=" + url.QueryEscape(cdnCMIECS)
+	query := "?name=" + cdnPreferHost + "&type=A&edns_client_subnet=" + cdnCMIECS
 	for _, ep := range []string{"https://1.12.12.12/resolve", "https://120.53.53.53/resolve"} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep+query, nil)
 		if err != nil {
