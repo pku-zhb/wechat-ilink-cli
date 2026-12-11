@@ -244,6 +244,13 @@ func cmdRead(args []string) int {
 	}
 	defer st.Close()
 
+	if st.HasPendingAttachments() {
+		if cli, cErr := ilink.NewClient(cfg.BaseURL, "", "WeChatILinkCLI/"+Version); cErr == nil {
+			svc := &service.Service{Cfg: cfg, Store: st, Client: cli}
+			svc.RetryPendingAttachments(ctx)
+		}
+	}
+
 	unreadOnly := *unread && !*allRecent
 	msgs, err := st.ReadInbox(ctx, unreadOnly, *limit, !*noAck)
 	if err != nil {

@@ -234,3 +234,147 @@ func TestEndToEndFlowAndProactiveQuotaGuard(t *testing.T) {
 		t.Fatalf("expected 2 held messages flushed, got flushed=%d err=%v", flushed, err)
 	}
 }
+
+func TestCDNRetryAndPendingAttachmentRecovery(t *testing.T) {
+	imgKey := []byte("abcdef1234567890")
+	imgPlain := []byte("RECOVERED_IMAGE_BYTES_98765")
+	imgCipher, err := crypto.EncryptAES128ECB(imgPlain, imgKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, b64HexKey, _ := crypto.EncodeOutboundAESKey(imgKey)
+
+	var (
+		mu       sync.Mutex
+		attempts int
+		failN    = 2 // fail first 2 attempts, succeed on 3rd
+	)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		cur := attempts
+		limit := failN
+		mu.Unlock()
+		if cur <= limit {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(imgCipher)
+	}))
+	defer srv.Close()
+
+	srvAddr := strings.TrimPrefix(srv.URL, "https://")
+	tmpDir := t.TempDir()
+	st, err := store.Open(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cli, err := ilink.NewClient("https://ilinkai.weixin.qq.com", "test-token", "TestAgent/0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliTransport := srv.Client().Transport.(*http.Transport).Clone()
+	cliTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	cliTransport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srvAddr)
+	}
+	cli.SetTransport(cliTransport)
+
+	svc := &Service{
+		Cfg: &config.Config{
+			BaseURL:      "https://ilinkai.weixin.qq.com",
+			BotID:        "bot1@im.bot",
+			OwnerID:      "owner1@im.wechat",
+			StateDir:     tmpDir,
+			MaxFileBytes: 5 * 1024 * 1024,
+		},
+		Store:  st,
+		Client: cli,
+		Logger: log.New(io.Discard, "", 0),
+	}
+	ctx := context.Background()
+
+	// Case A: 2 transient failures -> 3rd retry succeeds immediately during ProcessUpdates.
+	if _, _, _, err := svc.ProcessUpdates(ctx, &ilink.GetUpdatesResp{
+		GetUpdatesBuf: "c1",
+		Msgs: []ilink.InboundMessage{{
+			MessageID:   "9223372036854775810",
+			FromUserID:  "owner1@im.wechat",
+			MessageType: 1,
+			ItemList: []ilink.MessageItem{{
+				Type: 2,
+				ImageItem: &ilink.ImageItem{Media: &ilink.MediaRef{
+					EncryptQueryParam: "enc-param-a",
+					AESKey:            b64HexKey,
+				}},
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ReadInbox(ctx, true, 10, true)
+	if err != nil || len(msgs) != 1 || msgs[0].Attachments[0].Error != "" {
+		t.Fatalf("expected immediate retry to succeed, got %+v (err=%v)", msgs, err)
+	}
+	if got, _ := os.ReadFile(msgs[0].Attachments[0].LocalPath); string(got) != string(imgPlain) {
+		t.Fatalf("decrypted retry payload mismatch: %q", string(got))
+	}
+
+	// Case B: All 3 immediate attempts fail -> pending metadata retained in DB -> recovered on RetryPendingAttachments.
+	mu.Lock()
+	attempts = 0
+	failN = 3
+	mu.Unlock()
+
+	if _, _, _, err := svc.ProcessUpdates(ctx, &ilink.GetUpdatesResp{
+		GetUpdatesBuf: "c2",
+		Msgs: []ilink.InboundMessage{{
+			MessageID:   "9223372036854775811",
+			FromUserID:  "owner1@im.wechat",
+			MessageType: 1,
+			ItemList: []ilink.MessageItem{{
+				Type: 2,
+				ImageItem: &ilink.ImageItem{Media: &ilink.MediaRef{
+					EncryptQueryParam: "enc-param-b",
+					AESKey:            b64HexKey,
+				}},
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.HasPendingAttachments() {
+		t.Fatal("expected pending attachment metadata to be retained after 3 failures")
+	}
+	peek, err := st.ReadInbox(ctx, true, 10, false)
+	if err != nil || len(peek) != 1 || peek[0].Attachments[0].Error == "" || peek[0].Attachments[0].Pending != nil {
+		t.Fatalf("expected error attachment with redacted Pending in ReadInbox, got %+v", peek)
+	}
+
+	// CDN recovers -> RetryPendingAttachments fetches and decrypts in-place.
+	mu.Lock()
+	failN = 0
+	mu.Unlock()
+	if n := svc.RetryPendingAttachments(ctx); n != 1 {
+		t.Fatalf("expected 1 attachment recovered, got %d", n)
+	}
+	if st.HasPendingAttachments() {
+		t.Fatal("expected pending attachments cleared after recovery")
+	}
+	recoveredMsgs, err := st.ReadInbox(ctx, true, 10, true)
+	if err != nil || len(recoveredMsgs) != 1 || recoveredMsgs[0].Attachments[0].Error != "" {
+		t.Fatalf("expected recovered attachment without error, got %+v", recoveredMsgs)
+	}
+	if got, _ := os.ReadFile(recoveredMsgs[0].Attachments[0].LocalPath); string(got) != string(imgPlain) {
+		t.Fatalf("decrypted recovered payload mismatch: %q", string(got))
+	}
+
+	// Case C: ParseDoHIPv4 extracts global IPv4 A records cleanly.
+	ips := ilink.ParseDoHIPv4([]byte(`{"Answer":[{"type":5,"data":"novac2c.cdn.weixin.qq.com.dsa.dnsv1.com."},{"type":1,"data":"36.155.236.234"},{"type":1,"data":"36.155.222.76"},{"type":1,"data":"127.0.0.1"}]}`))
+	if len(ips) != 2 || ips[0] != "36.155.236.234" || ips[1] != "36.155.222.76" {
+		t.Fatalf("unexpected DoH IPs: %v", ips)
+	}
+}

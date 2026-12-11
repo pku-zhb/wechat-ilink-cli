@@ -32,12 +32,21 @@ const (
 	MetaLastError        = "last_error"
 )
 
+type PendingMedia struct {
+	FullURL           string `json:"full_url,omitempty"`
+	EncryptQueryParam string `json:"encrypt_query_param,omitempty"`
+	MediaAESKey       string `json:"media_aes_key,omitempty"`
+	HexKey            string `json:"hex_key,omitempty"`
+	AllowUnencrypted  bool   `json:"allow_unencrypted,omitempty"`
+}
+
 type Attachment struct {
-	Kind      string `json:"kind"` // image, file, video
-	FileName  string `json:"file_name"`
-	LocalPath string `json:"local_path"`
-	SizeBytes int64  `json:"size_bytes"`
-	Error     string `json:"error,omitempty"`
+	Kind      string        `json:"kind"` // image, file, video
+	FileName  string        `json:"file_name"`
+	LocalPath string        `json:"local_path"`
+	SizeBytes int64         `json:"size_bytes"`
+	Error     string        `json:"error,omitempty"`
+	Pending   *PendingMedia `json:"pending,omitempty"`
 }
 
 type InboxMessage struct {
@@ -345,6 +354,9 @@ func (s *Store) ReadInbox(ctx context.Context, unreadOnly bool, limit int, markR
 		}
 		if attRaw != "" {
 			_ = json.Unmarshal([]byte(attRaw), &m.Attachments)
+			for i := range m.Attachments {
+				m.Attachments[i].Pending = nil
+			}
 		}
 		if m.Status == "unread" {
 			seqs = append(seqs, m.Seq)
@@ -370,6 +382,47 @@ func (s *Store) ReadInbox(ctx context.Context, unreadOnly bool, limit int, markR
 		return nil, err
 	}
 	return out, nil
+}
+
+func (s *Store) HasPendingAttachments() bool {
+	var one int
+	return s.db.QueryRow(`SELECT 1 FROM inbox WHERE attachments_json LIKE '%"pending":%' LIMIT 1`).Scan(&one) == nil
+}
+
+func (s *Store) PendingAttachmentRows(limit int) ([]InboxMessage, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.Query(
+		`SELECT seq, id, weixin_msg_id, attachments_json FROM inbox WHERE attachments_json LIKE '%"pending":%' ORDER BY seq DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InboxMessage
+	for rows.Next() {
+		var m InboxMessage
+		var attRaw string
+		if err := rows.Scan(&m.Seq, &m.ID, &m.WeixinMsgID, &attRaw); err != nil {
+			return nil, err
+		}
+		if attRaw != "" {
+			_ = json.Unmarshal([]byte(attRaw), &m.Attachments)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateAttachments(seq int64, atts []Attachment) error {
+	raw, err := json.Marshal(atts)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE inbox SET attachments_json = ? WHERE seq = ?`, string(raw), seq)
+	return err
 }
 
 func (s *Store) EnqueueOutbox(items []OutboxItem) error {

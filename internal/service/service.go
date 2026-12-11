@@ -509,13 +509,27 @@ func (s *Service) saveInboundAttachment(ctx context.Context, msgID string, index
 	safeBase := sanitizeFilename(rawName)
 	data, err := s.Client.DownloadMedia(ctx, media, hexKey, allowUnencrypted, s.Cfg.MaxFileBytes)
 	if err != nil {
+		var pending *store.PendingMedia
+		if media != nil && (media.FullURL != "" || media.EncryptQueryParam != "") {
+			pending = &store.PendingMedia{
+				FullURL:           media.FullURL,
+				EncryptQueryParam: media.EncryptQueryParam,
+				MediaAESKey:       media.AESKey,
+				HexKey:            hexKey,
+				AllowUnencrypted:  allowUnencrypted,
+			}
+		}
 		return store.Attachment{
 			Kind:     kind,
 			FileName: safeBase,
 			Error:    err.Error(),
+			Pending:  pending,
 		}
 	}
+	return s.writeAttachmentFile(msgID, index, kind, safeBase, data)
+}
 
+func (s *Service) writeAttachmentFile(msgID string, index int, kind, safeBase string, data []byte) store.Attachment {
 	dayDir := filepath.Join(s.Store.StateDir(), "media", time.Now().UTC().Format("2006-01-02"))
 	if mkErr := os.MkdirAll(dayDir, 0o700); mkErr != nil {
 		return store.Attachment{
@@ -543,6 +557,44 @@ func (s *Service) saveInboundAttachment(ctx context.Context, msgID string, index
 		LocalPath: dest,
 		SizeBytes: int64(len(data)),
 	}
+}
+
+func (s *Service) RetryPendingAttachments(ctx context.Context) int {
+	rows, err := s.Store.PendingAttachmentRows(10)
+	if err != nil || len(rows) == 0 {
+		return 0
+	}
+	recovered := 0
+	for _, row := range rows {
+		changed := false
+		for i, att := range row.Attachments {
+			if att.Pending == nil {
+				continue
+			}
+			ref := &ilink.MediaRef{
+				FullURL:           att.Pending.FullURL,
+				EncryptQueryParam: att.Pending.EncryptQueryParam,
+				AESKey:            att.Pending.MediaAESKey,
+			}
+			data, dlErr := s.Client.DownloadMedia(ctx, ref, att.Pending.HexKey, att.Pending.AllowUnencrypted, s.Cfg.MaxFileBytes)
+			if dlErr != nil {
+				att.Error = dlErr.Error()
+				row.Attachments[i] = att
+				changed = true
+				continue
+			}
+			saved := s.writeAttachmentFile(row.WeixinMsgID, i, att.Kind, sanitizeFilename(att.FileName), data)
+			if saved.Error == "" {
+				row.Attachments[i] = saved
+				recovered++
+				changed = true
+			}
+		}
+		if changed {
+			_ = s.Store.UpdateAttachments(row.Seq, row.Attachments)
+		}
+	}
+	return recovered
 }
 
 func sanitizeFilename(name string) string {
@@ -744,6 +796,10 @@ func (s *Service) RunDaemon(ctx context.Context) error {
 			pendingHook = true
 			lastHookID = latestID
 			fireHookIfDue(false)
+		} else if s.Store.HasPendingAttachments() {
+			if n := s.RetryPendingAttachments(ctx); n > 0 {
+				s.Logger.Printf("recovered %d pending inbound attachment(s)", n)
+			}
 		}
 	}
 }

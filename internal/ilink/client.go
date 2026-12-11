@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pku-zhb/wechat-ilink-cli/internal/config"
@@ -30,6 +32,9 @@ const (
 	AppClientVersion      = (2 << 16) | (4 << 8) | 10 // 0x0002040a = 132106
 	DefaultBotType        = "3"
 	DefaultCDNBaseURL     = "https://novac2c.cdn.weixin.qq.com"
+	cdnPreferHost         = "novac2c.cdn.weixin.qq.com"
+	cdnCMIECS             = "120.241.0.0/16"
+	cdnMaxRetries         = 3
 	MaxAPIResponseBytes   = 4 * 1024 * 1024
 	QuotaRejectedRetCode  = -2
 	SessionExpiredRetCode = -14
@@ -219,6 +224,81 @@ type Client struct {
 	token      string
 	botAgent   string
 	httpClient *http.Client
+
+	cdnMu      sync.Mutex
+	cdnIPs     []string
+	cdnExpires time.Time
+	cdnNext    uint32
+}
+
+// ParseDoHIPv4 extracts global IPv4 A records from a DNSPod JSON DoH response.
+func ParseDoHIPv4(body []byte) []string {
+	var payload struct {
+		Answer []struct {
+			Type int    `json:"type"`
+			Data string `json:"data"`
+		} `json:"Answer"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return nil
+	}
+	var ips []string
+	for _, a := range payload.Answer {
+		if a.Type != 1 {
+			continue
+		}
+		ip := net.ParseIP(strings.TrimSpace(a.Data))
+		if ip4 := ip.To4(); ip4 != nil && ip4.IsGlobalUnicast() && !ip4.IsPrivate() {
+			s := ip4.String()
+			dup := false
+			for _, ex := range ips {
+				if ex == s {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				ips = append(ips, s)
+			}
+		}
+	}
+	return ips
+}
+
+func (c *Client) resolveCDNIPs(ctx context.Context) []string {
+	c.cdnMu.Lock()
+	defer c.cdnMu.Unlock()
+	if time.Now().Before(c.cdnExpires) {
+		return c.cdnIPs
+	}
+	dohClient := &http.Client{
+		Timeout:   2500 * time.Millisecond,
+		Transport: &http.Transport{},
+	}
+	query := "?name=" + cdnPreferHost + "&type=A&edns_client_subnet=" + url.QueryEscape(cdnCMIECS)
+	for _, ep := range []string{"https://1.12.12.12/resolve", "https://120.53.53.53/resolve"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep+query, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := dohClient.Do(req)
+		if err != nil {
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			if ips := ParseDoHIPv4(raw); len(ips) > 0 {
+				c.cdnIPs = ips
+				c.cdnExpires = time.Now().Add(5 * time.Minute)
+				return ips
+			}
+		}
+	}
+	c.cdnIPs = nil
+	c.cdnExpires = time.Now().Add(30 * time.Second)
+	return nil
 }
 
 func NewClient(baseURL, token, botAgent string) (*Client, error) {
@@ -232,28 +312,48 @@ func NewClient(baseURL, token, botAgent string) (*Client, error) {
 	if strings.TrimSpace(botAgent) == "" {
 		botAgent = "WeChatILinkCLI/0.1.0"
 	}
+	baseDialer := &net.Dialer{
+		Timeout:   6 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	cli := &Client{
+		baseURL:  baseURL,
+		token:    strings.TrimSpace(token),
+		botAgent: botAgent,
+	}
+	// Resolve novac2c.cdn.weixin.qq.com via China Mobile ECS so overseas clouds avoid China Telecom 163 evening packet loss.
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if host, port, err := net.SplitHostPort(addr); err == nil && strings.EqualFold(host, cdnPreferHost) {
+				if ips := cli.resolveCDNIPs(ctx); len(ips) > 0 {
+					start := int(atomic.AddUint32(&cli.cdnNext, 1) - 1)
+					tries := 2
+					if len(ips) < tries {
+						tries = len(ips)
+					}
+					for i := 0; i < tries; i++ {
+						ip := ips[(start+i)%len(ips)]
+						if conn, dErr := baseDialer.DialContext(ctx, "tcp4", net.JoinHostPort(ip, port)); dErr == nil {
+							return conn, nil
+						}
+					}
+				}
+			}
+			return baseDialer.DialContext(ctx, network, addr)
+		},
+		TLSHandshakeTimeout:   6 * time.Second,
 		ResponseHeaderTimeout: 45 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConns:          10,
 	}
-	return &Client{
-		baseURL:  baseURL,
-		token:    strings.TrimSpace(token),
-		botAgent: botAgent,
-		httpClient: &http.Client{
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+	cli.httpClient = &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
-	}, nil
+	}
+	return cli, nil
 }
 
 // SetTransport overrides the underlying HTTP RoundTripper (used by TLS unit tests)
@@ -544,13 +644,13 @@ func (c *Client) UploadMedia(ctx context.Context, toUserID string, rawData []byt
 
 	reqCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, uploadURL, bytes.NewReader(ciphertext))
-	if err != nil {
-		return MessageItem{}, err
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doCDN(reqCtx, func() (*http.Request, error) {
+		r, rErr := http.NewRequestWithContext(reqCtx, http.MethodPost, uploadURL, bytes.NewReader(ciphertext))
+		if rErr == nil {
+			r.Header.Set("Content-Type", "application/octet-stream")
+		}
+		return r, rErr
+	})
 	if err != nil {
 		return MessageItem{}, fmt.Errorf("cdn upload failed: %w", err)
 	}
@@ -611,11 +711,9 @@ func (c *Client) DownloadMedia(ctx context.Context, media *MediaRef, hexKey stri
 
 	reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doCDN(reqCtx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(reqCtx, http.MethodGet, dlURL, nil)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("cdn download failed: %w", err)
 	}
@@ -649,6 +747,37 @@ func (c *Client) DownloadMedia(ctx context.Context, media *MediaRef, hexKey stri
 		return nil, fmt.Errorf("attachment exceeds max_file_bytes (%d)", maxBytes)
 	}
 	return data, nil
+}
+
+func (c *Client) doCDN(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < cdnMaxRetries; attempt++ {
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.httpClient.Do(req)
+		if err == nil && resp.StatusCode < 500 {
+			return resp, nil
+		}
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+		} else {
+			lastErr = err
+		}
+		if ctx.Err() != nil || attempt == cdnMaxRetries-1 {
+			break
+		}
+		c.httpClient.CloseIdleConnections()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return nil, lastErr
 }
 
 func isTimeoutError(err error) bool {
